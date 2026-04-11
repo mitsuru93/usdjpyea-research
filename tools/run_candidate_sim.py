@@ -8,11 +8,12 @@ from pathlib import Path
 
 import yaml
 
+from research.features import FEATURE_SET_VERSION, attach_features_to_candidates, build_feature_frame
 from research.io.csv_loader import load_ohlc_csv
 from research.scoring.summary import summarize_outcomes
 from research.simulator.candidate_engine import ASSUMPTION_VERSION, build_candidates
 from research.simulator.envelope import DEVIATION_RATE, EMA_SPAN, add_envelope_columns
-from research.simulator.outcome_engine import DEFAULT_MAX_HOLDING_BARS, evaluate_candidates
+from research.simulator.outcome_engine import DEFAULT_MAX_HOLDING_BARS, PIP_SIZE, evaluate_candidates
 from research.simulator.session import INPUT_TIMEZONE_MODES, add_session_columns
 
 
@@ -43,7 +44,11 @@ def main() -> None:
     ohlc_df = load_ohlc_csv(args.input_csv)
     tagged_df = add_session_columns(ohlc_df, input_timezone_mode=args.input_timezone_mode)
     env_df = add_envelope_columns(tagged_df)
-    candidates_df = build_candidates(env_df)
+    feature_df = build_feature_frame(env_df)
+
+    base_candidates = build_candidates(env_df)
+    candidates_df = attach_features_to_candidates(base_candidates, feature_df)
+
     outcomes_df = evaluate_candidates(env_df, candidates_df, max_holding_bars=args.max_holding_bars)
     summaries = summarize_outcomes(outcomes_df)
 
@@ -55,9 +60,11 @@ def main() -> None:
 
     metadata = {
         "simulator_version": "v1",
+        "feature_set_version": FEATURE_SET_VERSION,
         "assumption_version": ASSUMPTION_VERSION,
         "input_csv": str(Path(args.input_csv).resolve()),
         "symbol_timeframe_baseline": "USDJPY_M1",
+        "pip_size": PIP_SIZE,
         "timeline_handling": {
             "raw_datetime_column": "datetime",
             "input_timezone_mode": args.input_timezone_mode,
@@ -93,6 +100,7 @@ def main() -> None:
         f"losses={(outcomes_df['outcome_status'] == 'loss').sum() if not outcomes_df.empty else 0}",
         f"timeouts={(outcomes_df['outcome_status'] == 'timeout').sum() if not outcomes_df.empty else 0}",
         f"tz_mode={args.input_timezone_mode}",
+        f"feature_set={FEATURE_SET_VERSION}",
         f"out={output_dir}",
     )
 
