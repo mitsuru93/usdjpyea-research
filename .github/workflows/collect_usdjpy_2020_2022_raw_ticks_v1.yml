@@ -1,0 +1,22 @@
+name: Collect USDJPY 2020 and 2022 Raw Ticks v1
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/collect_usdjpy_2020_2022_raw_ticks_v1.yml
+
+permissions:
+  contents: write
+
+jobs:
+  collect:
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        year: [2020, 2022]
+    uses: ./.github/workflows/collect_usdjpy_raw_ticks_year_reusable_v1.yml
+    with:
+      year: ${{ matrix.year }}
