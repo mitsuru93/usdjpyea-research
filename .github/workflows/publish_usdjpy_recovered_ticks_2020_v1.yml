@@ -1,0 +1,74 @@
+name: Publish USDJPY Recovered Ticks 2020 v1
+
+on:
+  push:
+    paths:
+      - out3/publish_usdjpy_recovered_ticks_2020_v1.yml
+      - .github/tick-publish-2020-20261222.trigger
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    name: publish-usdjpy-2020
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: usdjpy-2020-raw-bidask-ticks-v1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download recovered 2020 month artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: recovered-month-2020-*
+          run-id: 51012209639
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: release-assets
+      - name: Verify recovered month assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          root = Path("release-assets")
+          for number in range(1, 13):
+              month = f"{number:02d}"
+              month_id = f"2020-{month}"
+              archive = root / f"usdjpy-2020-{month}-raw-ticks-v1.tar.gz"
+              manifest = root / f"usdjpy-2020-{month}-raw-ticks-v1.manifest.json"
+              if not archive.is_file():
+                  raise SystemExit(f"missing archive: {archive}")
+              if not manifest.is_file():
+                  raise SystemExit(f"missing manifest: {manifest}")
+              try:
+                  data = json.loads(manifest.read_text(encoding="utf-8"))
+              except (OSError, json.JSONDecodeError) as exc:
+                  raise SystemExit(f"invalid manifest {manifest}: {exc}")
+              if data.get("accepted") is not True:
+                  raise SystemExit(f"manifest not accepted: {manifest}")
+              if data.get("month") != month_id:
+                  raise SystemExit(f"manifest month mismatch in {manifest}: {data.get('month')!r}")
+              print(f"verified {month_id}: {archive.name}, {manifest.name}")
+
+          print("release-assets files:")
+          for path in sorted(root.iterdir()):
+              if path.is_file():
+                  print(f"{path.name}\t{path.stat().st_size} bytes")
+          PY
+      - name: Create release if needed and upload assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" \
+              --title "$RELEASE_TAG" \
+              --notes "Recovered USDJPY raw bid/ask ticks for 2020."
+          fi
+          gh release upload "$RELEASE_TAG" release-assets/* --clobber
+          gh release view "$RELEASE_TAG" --json assets \
+            --jq '.assets[] | "\(.name)\t\(.size) bytes"'
