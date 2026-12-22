@@ -1,0 +1,346 @@
+name: Recover USDJPY Raw Ticks 2020 2022 2026 H1 v1
+
+on:
+  push:
+    paths:
+      - out/recover_usdjpy_raw_ticks_2020_2022_2026h1_v1.yml
+      - .github/tick-recovery-20261222.trigger
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  recover-and-publish:
+    name: recover-${{ matrix.year }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - year: 2020
+            source_run_id: "50759031692"
+            months: "01 02 03 04 05 06 07 08 09 10 11 12"
+            release_tag: usdjpy-2020-raw-bidask-ticks-v1
+          - year: 2022
+            source_run_id: "50759031692"
+            months: "01 02 03 04 05 06 07 08 09 10 11 12"
+            release_tag: usdjpy-2022-raw-bidask-ticks-v1
+          - year: 2026
+            source_run_id: "50759031737"
+            months: "01 02 03 04 05 06"
+            release_tag: usdjpy-2026-raw-bidask-ticks-v1
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SYMBOL: USDJPY
+      YEAR: ${{ matrix.year }}
+      SOURCE_RUN_ID: ${{ matrix.source_run_id }}
+      RELEASE_TAG: ${{ matrix.release_tag }}
+      TARGET_MONTHS: ${{ matrix.months }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Recover, validate, and publish all target months
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import calendar
+          import hashlib
+          import json
+          import os
+          import re
+          import shutil
+          import subprocess
+          import tempfile
+          import zipfile
+          from datetime import date, timedelta
+          from pathlib import Path
+
+          year = int(os.environ["YEAR"])
+          source_run = os.environ["SOURCE_RUN_ID"]
+          target_months = os.environ["TARGET_MONTHS"].split()
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GH_TOKEN"]
+          workspace = Path.cwd()
+          downloader = workspace / "tools/download_dukascopy_raw_tick_day_v1.py"
+          release_root = workspace / "release-assets"
+          release_root.mkdir(parents=True, exist_ok=True)
+
+          def sha256(path):
+              digest = hashlib.sha256()
+              with path.open("rb") as stream:
+                  for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                      digest.update(chunk)
+              return digest.hexdigest()
+
+          def gh_json(endpoint):
+              return json.loads(subprocess.check_output(
+                  ["gh", "api", endpoint, "--header", "Accept: application/vnd.github+json"],
+                  text=True,
+              ))
+
+          # List every source-run artifact page; artifact names encode the month/day and run attempt.
+          artifacts = []
+          page = 1
+          while True:
+              payload = gh_json(
+                  f"repos/{repo}/actions/runs/{source_run}/artifacts?per_page=100&page={page}"
+              )
+              batch = payload.get("artifacts", [])
+              artifacts.extend(batch)
+              if len(batch) < 100:
+                  break
+              page += 1
+          artifacts = [item for item in artifacts if not item.get("expired")]
+          print(f"source run {source_run}: listed {len(artifacts)} non-expired artifacts across {page} page(s)")
+
+          def download_artifact(item, destination):
+              archive = destination.with_suffix(".zip")
+              archive.parent.mkdir(parents=True, exist_ok=True)
+              with archive.open("wb") as stream:
+                  subprocess.run(
+                      ["gh", "api", item["archive_download_url"], "--header",
+                       "Accept: application/vnd.github+json"],
+                      stdout=stream, check=True,
+                  )
+              destination.mkdir(parents=True, exist_ok=True)
+              with zipfile.ZipFile(archive) as bundle:
+                  bundle.extractall(destination)
+              archive.unlink()
+              return destination
+
+          def find_named(root, name):
+              matches = list(root.rglob(name))
+              return matches[0] if len(matches) == 1 else None
+
+          def month_artifact(month):
+              prefix = f"usdjpy-{year}-raw-ticks-month-{month}-{source_run}-"
+              candidates = [a for a in artifacts if a["name"].startswith(prefix)]
+              # An artifact name includes run_attempt. If retried, use the latest attempt artifact.
+              candidates.sort(key=lambda a: (int(a["name"].rsplit("-", 1)[-1]), a["id"]))
+              return candidates[-1] if candidates else None
+
+          def check_day(root, day):
+              problems = []
+              manifest_path = root / "download_manifest.jsonl"
+              summary_path = root / "day_summary.json"
+              sums_path = root / "SHA256SUMS"
+              if not all(p.is_file() for p in (manifest_path, summary_path, sums_path)):
+                  return False, [f"{day}: missing manifest, summary, or SHA256SUMS"]
+              try:
+                  summary = json.loads(summary_path.read_text(encoding="utf-8"))
+                  manifest_bytes = manifest_path.read_bytes()
+                  rows = [json.loads(line) for line in manifest_bytes.decode("utf-8").splitlines() if line.strip()]
+                  final = {row["hour_start_utc"]: row for row in rows}
+                  expected_start = f"{day}T00:00:00Z"
+                  if summary.get("symbol") != "USDJPY" or summary.get("start_utc") != expected_start:
+                      problems.append(f"{day}: summary identity/start mismatch")
+                  expected_end = f"{(date.fromisoformat(day) + timedelta(days=1)).isoformat()}T00:00:00Z"
+                  if summary.get("end_utc") != expected_end:
+                      problems.append(f"{day}: summary end mismatch")
+                  if summary.get("expected_hours") != 24 or summary.get("resolved_hours") != 24:
+                      problems.append(f"{day}: summary expected/resolved hours mismatch")
+                  if summary.get("manifest_sha256") != hashlib.sha256(manifest_bytes).hexdigest():
+                      problems.append(f"{day}: manifest checksum mismatch in summary")
+                  if len(final) != 24:
+                      problems.append(f"{day}: final hour records={len(final)} expected=24")
+                  expected_hours = {f"{day}T{hour:02d}:00:00Z" for hour in range(24)}
+                  if set(final) != expected_hours:
+                      problems.append(f"{day}: manifest hour keys do not cover the exact UTC day")
+                  for record in final.values():
+                      if record.get("status") == "error":
+                          problems.append(f"{day}: terminal error {record.get('hour_start_utc')} {record.get('error_type')}")
+                      if record.get("status") == "downloaded":
+                          for path_key, hash_key in (("source_bi5_path", "source_bi5_sha256"),
+                                                     ("decoded_csv_path", "decoded_csv_sha256")):
+                              rel = record.get(path_key)
+                              path = root / rel if rel else None
+                              if path is None or not path.is_file() or sha256(path) != record.get(hash_key):
+                                  problems.append(f"{day}: {path_key} mismatch {record.get('hour_start_utc')}")
+                          if int(record.get("negative_spread_rows", 0)) != 0:
+                              problems.append(f"{day}: negative spreads in {record.get('hour_start_utc')}")
+                  if int(summary.get("error_hours", -1)) != 0 or int(summary.get("negative_spread_rows", -1)) != 0:
+                      problems.append(f"{day}: summary contains errors or negative spreads")
+                  # Verify every file listed by the packet checksum file, using its packet-relative path.
+                  listed = set()
+                  for line in sums_path.read_text(encoding="utf-8").splitlines():
+                      if not line.strip():
+                          continue
+                      digest, rel = line.split(None, 1)
+                      rel = rel.lstrip(" *")
+                      checksum_path = Path(rel)
+                      if checksum_path.is_absolute():
+                          parts = checksum_path.parts
+                          if day not in parts:
+                              problems.append(f"{day}: SHA256SUMS path has no date directory {rel}")
+                              continue
+                          normalized = Path(*parts[parts.index(day) + 1:]).as_posix()
+                          path = root / normalized
+                      else:
+                          normalized = checksum_path.as_posix()
+                          path = root / checksum_path
+                      listed.add(normalized)
+                      if not path.is_file() or sha256(path) != digest:
+                          problems.append(f"{day}: SHA256SUMS mismatch {rel}")
+                  required = {p.relative_to(root).as_posix() for p in root.rglob("*")
+                              if p.is_file() and p.name != "SHA256SUMS"}
+                  if listed != required:
+                      problems.append(f"{day}: SHA256SUMS file list mismatch")
+              except Exception as exc:
+                  problems.append(f"{day}: packet parse/validation error: {type(exc).__name__}: {exc}")
+              return not problems, problems
+
+          def locate_day_dirs(root, month):
+              result = {}
+              for candidate in root.rglob(f"{year}-{month}-??"):
+                  if candidate.is_dir() and re.fullmatch(rf"{year}-{month}-\d{{2}}", candidate.name):
+                      result.setdefault(candidate.name, []).append(candidate)
+              return result
+
+          for month in target_months:
+              month_id = f"{year}-{month}"
+              archive_name = f"usdjpy-{year}-{month}-raw-ticks-v1.tar.gz"
+              manifest_name = f"usdjpy-{year}-{month}-raw-ticks-v1.manifest.json"
+              sums_name = f"usdjpy-{year}-{month}-raw-ticks-v1.SHA256SUMS"
+              accepted_copy = False
+              artifact = month_artifact(month)
+              if artifact:
+                  with tempfile.TemporaryDirectory(prefix=f"month-{month}-") as temp:
+                      extracted = download_artifact(artifact, Path(temp) / "artifact")
+                      manifest_path = find_named(extracted, manifest_name)
+                      tar_path = find_named(extracted, archive_name)
+                      if manifest_path and tar_path:
+                          try:
+                              data = json.loads(manifest_path.read_text(encoding="utf-8"))
+                              if data.get("accepted") is True and data.get("month") == month_id:
+                                  shutil.copy2(tar_path, release_root / archive_name)
+                                  shutil.copy2(manifest_path, release_root / manifest_name)
+                                  sums_path = find_named(extracted, sums_name)
+                                  if sums_path:
+                                      shutil.copy2(sums_path, release_root / sums_name)
+                                  else:
+                                      (release_root / sums_name).write_text(
+                                          f"{sha256(release_root / archive_name)}  {archive_name}\\n"
+                                          f"{sha256(release_root / manifest_name)}  {manifest_name}\\n",
+                                          encoding="utf-8",
+                                      )
+                                  accepted_copy = True
+                          except (OSError, ValueError):
+                              accepted_copy = False
+              if accepted_copy:
+                  print(f"MONTH {month_id}: accepted source package reused verbatim; repaired dates=none")
+                  continue
+
+              print(f"MONTH {month_id}: source package rejected or missing; validating day packets")
+              days = calendar.monthrange(year, int(month))[1]
+              expected_dates = [date(year, int(month), d).isoformat() for d in range(1, days + 1)]
+              staging = Path(tempfile.mkdtemp(prefix=f"staging-{month}-"))
+              repaired_dates = []
+              # Fetch each date's source day artifact. Multiple attempts are resolved by newest run attempt.
+              for day in expected_dates:
+                  prefix = f"usdjpy-raw-ticks-{day}-{source_run}-"
+                  candidates = [a for a in artifacts if a["name"].startswith(prefix)]
+                  candidates.sort(key=lambda a: (int(a["name"].rsplit("-", 1)[-1]), a["id"]))
+                  chosen_root = None
+                  if candidates:
+                      packet_root = download_artifact(candidates[-1], staging / f"packet-{day}")
+                      day_dirs = locate_day_dirs(packet_root, month)
+                      selected = day_dirs.get(day, [])
+                      if len(selected) == 1:
+                          ok, issues = check_day(selected[0], day)
+                          if ok:
+                              shutil.copytree(selected[0], staging / day, dirs_exist_ok=True)
+                              chosen_root = staging / day
+                          else:
+                              print(f"{day}: source packet invalid: {'; '.join(issues[:5])}")
+                      else:
+                          print(f"{day}: expected exactly one date directory in packet, found {len(selected)}")
+                  if chosen_root is None:
+                      repaired_dates.append(day)
+                      target = staging / day
+                      if target.exists():
+                          shutil.rmtree(target)
+                      subprocess.run([
+                          "python", str(downloader), "--symbol", "USDJPY",
+                          "--start", f"{day}T00", "--end", f"{(date.fromisoformat(day) + timedelta(days=1)).isoformat()}T00",
+                          "--output-root", str(target),
+                          "--manifest-out", str(target / "download_manifest.jsonl"),
+                          "--summary-out", str(target / "day_summary.json"),
+                          "--retries", "4", "--retry-passes", "3",
+                          "--request-timeout", "45", "--request-interval", "0.05", "--max-errors", "0",
+                      ], check=False)
+                      if target.is_dir():
+                          with (target / "SHA256SUMS").open("w", encoding="utf-8", newline="\n") as sums:
+                              files = sorted(p for p in target.rglob("*") if p.is_file() and p.name != "SHA256SUMS")
+                              for path in files:
+                                  sums.write(f"{sha256(path)}  {path.relative_to(target).as_posix()}\n")
+              
+              # One packet is retained for every expected date; all dates must pass before any release upload.
+              month_failures = []
+              totals = {"expected_days": days, "present_days": 0, "expected_hours": days * 24,
+                        "resolved_hours": 0, "downloaded_hours": 0, "missing_404_hours": 0,
+                        "no_tick_hours": 0, "error_hours": 0, "tick_rows": 0,
+                        "negative_spread_rows": 0, "source_bi5_bytes": 0, "decoded_csv_bytes": 0}
+              day_summaries = []
+              for day in expected_dates:
+                  root = staging / day
+                  ok, issues = check_day(root, day)
+                  if not ok:
+                      month_failures.extend(issues)
+                      continue
+                  totals["present_days"] += 1
+                  summary = json.loads((root / "day_summary.json").read_text(encoding="utf-8"))
+                  day_summaries.append(summary)
+                  for key in ("resolved_hours", "downloaded_hours", "missing_404_hours", "no_tick_hours",
+                              "error_hours", "tick_rows", "negative_spread_rows", "source_bi5_bytes", "decoded_csv_bytes"):
+                      totals[key] += int(summary[key])
+              month_manifest = {
+                  "schema_version": f"usdjpy_{year}_raw_tick_month_v1", "symbol": "USDJPY",
+                  "month": month_id, "workflow_run_id": os.environ["GITHUB_RUN_ID"],
+                  "workflow_run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+                  "source": "Dukascopy BI5 public Bid/Ask ticks", "totals": totals,
+                  "failures": month_failures, "day_summaries": day_summaries,
+                  "accepted": (not month_failures and totals["present_days"] == days
+                               and totals["resolved_hours"] == totals["expected_hours"]
+                               and totals["error_hours"] == 0 and totals["negative_spread_rows"] == 0),
+              }
+              if not month_manifest["accepted"]:
+                  print(f"MONTH {month_id}: invalid after repair; repaired dates={repaired_dates}")
+                  raise SystemExit("month validation failed: " + "; ".join(month_failures[:20]))
+              manifest_path = release_root / manifest_name
+              manifest_path.write_text(json.dumps(month_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+              day_names = expected_dates
+              subprocess.run([
+                  "tar", "-czf", str(release_root / archive_name), "-C", str(staging), *day_names,
+              ], check=True)
+              sums_path = release_root / sums_name
+              sums_path.write_text(
+                  f"{sha256(release_root / archive_name)}  {archive_name}\n"
+                  f"{sha256(manifest_path)}  {manifest_name}\n", encoding="utf-8")
+              print(f"MONTH {month_id}: rebuilt accepted; repaired dates={','.join(repaired_dates) or 'none'}")
+
+          assets = sorted(p for p in release_root.iterdir() if p.is_file())
+          expected_count = len(target_months) * 3
+          if len(assets) != expected_count:
+              raise SystemExit(f"refusing partial publication: expected {expected_count} assets, found {len(assets)}")
+          print("FINAL ASSET LIST:")
+          for asset in assets:
+              print(f"  {asset.name} ({asset.stat().st_size} bytes)")
+          PY
+      - name: Create Release if absent and upload validated assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "USDJPY ${YEAR} Raw Dukascopy Bid/Ask Ticks v1" \
+              --notes "Recovered monthly raw Bid/Ask tick packages."
+          fi
+          mapfile -t ASSETS < <(find release-assets -maxdepth 1 -type f -print | sort)
+          gh release upload "$RELEASE_TAG" "${ASSETS[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          echo "Published assets to $RELEASE_TAG:"
+          printf '  %s\n' "${ASSETS[@]}"
